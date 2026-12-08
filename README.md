@@ -54,6 +54,8 @@ A CarPlay-style desk controller for **YouTube Music**, built for an old Android 
 
 If Windows Firewall asks about PowerShell, allow it on private networks. The phone talks to the PC helper on port **26540**.
 
+**TruckNav 0.7.0 and newer** have their own voice guidance. Use either TruckNav's voice or the Desk Thing's voice directions, not both, or every turn is announced twice: turn off **Voice Navigation** in TruckNav's settings, or turn off voice directions on the Desk Thing's map.
+
 ## Files
 
 | File | What it does |
