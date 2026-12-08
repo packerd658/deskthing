@@ -13,12 +13,19 @@
     padding: 10px 16px; border-radius: 999px; opacity: 0; transition: opacity .3s; pointer-events: none;
   }
   #say.show { opacity: 1; }
+  #dbg {
+    display: none; position: absolute; left: 8px; top: 8px; z-index: 3; max-width: 70%;
+    background: rgba(0,0,0,.8); color: #9f9; font: 12px/1.4 ui-monospace, monospace;
+    padding: 6px 8px; border-radius: 6px; pointer-events: none; white-space: pre-wrap;
+  }
 </style>
 </head>
 <body>
 <!-- TruckNav itself, from the same address, so this page can read its turn card -->
 <iframe id="nav" src="/" allow="fullscreen; autoplay"></iframe>
 <div id="say"></div>
+<!-- open navvoice.html?debug to see what the voice page reads from TruckNav -->
+<div id="dbg"></div>
 <script>
 (() => {
   // ---------- settings (the Desk Thing can change these with postMessage) ----------
@@ -37,6 +44,7 @@
   function speak(text, force) {
     if (!voiceOn && !force) return;
     bubble(text);
+    lastSaid = text;
     parent.postMessage({ navVoice: 'said', text }, '*');
     if (!useHelper) {
       try {
@@ -67,19 +75,71 @@
 
   // ---------- reading TruckNav's turn card ----------
   // The card shows two lines: "0.4 mi" and "Turn left" (or "Keep right", "2nd exit", "Arrived"...)
-  function readCard() {
-    let doc;
-    try { doc = document.getElementById('nav').contentDocument; } catch { return null; }
-    if (!doc) return null;
+  // TruckNav has redesigned this card between versions, so if the old layout isn't there
+  // we look for any short distance label ("0.4 mi") sitting next to a turn instruction.
+  const DIST_RE = /^(\d+(?:[.,]\d+)?)\s*(mi|miles?|km|m|ft|feet|yd)\.?$/i;
+  const TURN_RE = /\b(turn|keep|bear|exit|merge|continue|arriv\w*|roundabout|take|head|follow|u-turn|slight|sharp|straight|ramp|onto|enter|leave)\b/i;
+  const clean = (el) => (el.textContent || '').replace(/\s+/g, ' ').trim();
+  const shown = (el) => !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
+  let lastHow = 'not found';
+
+  function parseDist(distText) {
+    const m = distText.match(/([\d.,]+)\s*([a-zA-Z]+)/);
+    if (!m) return { dist: NaN, unit: '' };
+    return { dist: parseFloat(m[1].replace(',', '.')), unit: m[2].toLowerCase() };
+  }
+
+  function readOldCard(doc) {
     const info = doc.querySelector('.turn-info');
     if (!info || !info.offsetParent) return null;           // hidden when not navigating
     const ps = info.querySelectorAll('p');
     if (ps.length < 2) return null;
-    const distText = ps[0].textContent.trim();
     const text = ps[1].textContent.trim();
-    const m = distText.match(/([\d.,]+)\s*([a-zA-Z]+)/);
-    if (!m) return { text, dist: NaN, unit: '' };
-    return { text, dist: parseFloat(m[1].replace(',', '.')), unit: m[2].toLowerCase() };
+    if (!text) return null;
+    return Object.assign({ text }, parseDist(ps[0].textContent.trim()));
+  }
+
+  function findCard(doc) {
+    const els = doc.body ? doc.body.querySelectorAll('*') : [];
+    const dists = [];
+    for (const el of els) {
+      if (el.tagName === 'SCRIPT' || el.tagName === 'STYLE') continue;
+      const t = el.textContent;
+      if (!t || t.length > 24) continue;
+      const c = clean(el);
+      if (!DIST_RE.test(c)) continue;
+      // keep the innermost element holding the label
+      if ([...el.children].some(ch => DIST_RE.test(clean(ch)))) continue;
+      if (shown(el)) dists.push(el);
+    }
+    for (const d of dists) {
+      let box = d.parentElement;
+      for (let i = 0; i < 4 && box; i++, box = box.parentElement) {
+        if (clean(box).length > 160) break;                  // that's the whole page, not the card
+        const parts = [...box.querySelectorAll('*')].filter(el =>
+          el !== d && !el.contains(d) && !el.children.length && shown(el));
+        const instr = parts.map(clean).find(t => t.length > 2 && t.length < 100 && TURN_RE.test(t) && !DIST_RE.test(t));
+        if (instr) return Object.assign({ text: instr }, parseDist(clean(d)));
+      }
+    }
+    // the arrival card may have no distance on it
+    for (const el of els) {
+      if (el.children.length || !el.textContent || el.textContent.length > 40) continue;
+      const c = clean(el);
+      if (/^(you have )?arrived/i.test(c) && shown(el)) return { text: c, dist: NaN, unit: '' };
+    }
+    return null;
+  }
+
+  function readCard() {
+    let doc;
+    try { doc = document.getElementById('nav').contentDocument; } catch { lastHow = "can't read the map"; return null; }
+    if (!doc) { lastHow = "can't read the map"; return null; }
+    const old = readOldCard(doc);
+    if (old) { lastHow = 'found'; return old; }
+    const card = findCard(doc);
+    lastHow = card ? 'found (new layout)' : 'not found';
+    return card;
   }
 
   const unitWord = (u, d) => {
@@ -93,9 +153,21 @@
   const isFollow = (t) => /follow|head on route/i.test(t);
   const sentence = (t) => t.charAt(0).toLowerCase() + t.slice(1);
 
+  const DEBUG = /[?&]debug\b/.test(location.search);
+  let lastSaid = '';
+  if (DEBUG) document.getElementById('dbg').style.display = 'block';
+  function showDebug(c) {
+    if (!DEBUG) return;
+    document.getElementById('dbg').textContent =
+      'Turn card: ' + lastHow + (c ? `\n  "${isFinite(c.dist) ? c.dist + ' ' + c.unit : '-'}" / "${c.text}"` : '') +
+      '\nVoice: ' + (!voiceOn ? 'off' : useHelper ? 'PC voice (port 26540)' : 'phone voice') +
+      '\nLast spoken: ' + (lastSaid || '-');
+  }
+
   let cur = null, saidFar = false, saidNear = false, saidArrive = false, lastDist = Infinity, navigating = false;
   function tick() {
     const c = readCard();
+    showDebug(c);
     if (!c) {
       if (navigating) { navigating = false; cur = null; saidArrive = false; }
       return;
@@ -186,7 +258,7 @@
       const t = setInterval(() => {
         tries++;
         try {
-          const btn = [...f.contentDocument.querySelectorAll('button')].find(b => /start navigation/i.test(b.textContent));
+          const btn = [...f.contentDocument.querySelectorAll('button')].find(b => /^start(\s+(navigation|nav|route))?$|start navigation/i.test(clean(b)));
           if (btn) { btn.click(); clearInterval(t); }
         } catch {}
         if (tries > 60) clearInterval(t);
